@@ -76,8 +76,10 @@ def build_route_payload(route: dict) -> dict:
         "gateway": route["gateway"],
         "metricValue": route.get("metricValue", 1),
         "isTunneled": route.get("isTunneled", False),
-        "egressInterfaceVirtualRouter": route.get("egressInterfaceVirtualRouter", "Global")
-    }       
+    }
+    # egressInterfaceVirtualRouter is not sent: the FMC reports it inside the
+    # read-only "metadata" block and derives it from interfaceName; it is not
+    # a settable field in the OAS 7.6.5 route models.
     return payload
 
 

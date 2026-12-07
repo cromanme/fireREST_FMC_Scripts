@@ -84,8 +84,10 @@ def build_route_payload(route: dict) -> dict:
         "gateway": route["gateway"],
         "metricValue": route.get("metricValue", 1),
         "isTunneled": route.get("isTunneled", False),
-        "egressInterfaceVirtualRouter": route.get("egressInterfaceVirtualRouter", "Global"),
     }
+    # egressInterfaceVirtualRouter is not sent: the FMC reports it inside the
+    # read-only "metadata" block, and VrfIPv4StaticRouteModel (OAS 7.6.5) has
+    # no such field, so it cannot be set on POST.
     return payload
 
 
