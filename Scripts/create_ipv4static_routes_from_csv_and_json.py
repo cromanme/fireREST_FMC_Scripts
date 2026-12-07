@@ -76,10 +76,8 @@ def build_route_payload(route: dict) -> dict:
         "gateway": route["gateway"],
         "metricValue": route.get("metricValue", 1),
         "isTunneled": route.get("isTunneled", False),
-    }
-    # Optional: only present on routes that leak to another virtual router.
-    if route.get("egressInterfaceVirtualRouter"):
-        payload["egressInterfaceVirtualRouter"] = route["egressInterfaceVirtualRouter"]
+        "egressInterfaceVirtualRouter": route.get("egressInterfaceVirtualRouter", "Global")
+    }       
     return payload
 
 
