@@ -69,7 +69,7 @@ def build_route_payload(route: dict) -> dict:
     Returns:
         dict: Payload ready to be sent to the FMC API.
     """
-    return {
+    payload = {
         "type": route.get("type", "IPv4StaticRoute"),
         "interfaceName": route["interfaceName"],
         "selectedNetworks": route["selectedNetworks"],
@@ -77,6 +77,10 @@ def build_route_payload(route: dict) -> dict:
         "metricValue": route.get("metricValue", 1),
         "isTunneled": route.get("isTunneled", False),
     }
+    # Optional: only present on routes that leak to another virtual router.
+    if route.get("egressInterfaceVirtualRouter"):
+        payload["egressInterfaceVirtualRouter"] = route["egressInterfaceVirtualRouter"]
+    return payload
 
 
 # ---------------------------------------------------------------------------
