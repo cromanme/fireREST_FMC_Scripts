@@ -12,11 +12,25 @@ import csv
 import json
 import logging
 import os
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fireREST import FMC
+from fireREST import exceptions as fireREST_exceptions
 
 logger = logging.getLogger(__name__)
+
+# Maps an object 'type' (lower-cased) as recorded in an FMC export to the
+# matching fireREST client attribute under fmc.object.
+OBJECT_TYPE_TO_CLIENT_ATTR: Dict[str, str] = {
+    "host": "host",
+    "network": "network",
+    "networkgroup": "networkgroup",
+    "range": "range",
+    "fqdn": "fqdn",
+    "securityzone": "securityzone",
+    "interfacegroup": "interfacegroup",
+    "slamonitor": "slamonitor",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -206,3 +220,128 @@ def write_csv(path: str, rows: List[dict], fieldnames: List[str]) -> None:
         logger.error("OS error writing CSV '%s': %s", path, e)
     except Exception as e:
         logger.error("Unexpected error writing CSV '%s': %s", path, e)
+
+
+# ---------------------------------------------------------------------------
+# Cross-FMC object resolution
+# ---------------------------------------------------------------------------
+
+def resolve_object_by_name(
+    fmc: FMC,
+    obj_ref: Dict[str, Any],
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]],
+) -> Optional[Dict[str, str]]:
+    """
+    Resolve an object reference exported from one FMC to its equivalent on
+    another FMC by looking it up by name. UUIDs are not portable across FMC
+    instances, so the exported 'id' is ignored.
+
+    Results (including failures) are cached per (type, name) so an object
+    shared by many rules is only looked up once.
+
+    Args:
+        fmc (FMC): Connected destination FMC client.
+        obj_ref (Dict[str, Any]): Exported reference with 'type' and 'name'.
+        cache (Dict): Lookup cache shared across calls; pass the same dict
+            for the whole run.
+
+    Returns:
+        Optional[Dict[str, str]]: {"type", "id", "name"} on the destination
+        FMC, or None if the object is missing or its type is unsupported.
+    """
+    obj_type = obj_ref.get("type")
+    obj_name = obj_ref.get("name")
+    if not obj_type or not obj_name:
+        logger.error("Object reference is missing 'type' or 'name': %s", obj_ref)
+        return None
+
+    key = (obj_type.lower(), obj_name)
+    if key in cache:
+        return cache[key]
+
+    attr = OBJECT_TYPE_TO_CLIENT_ATTR.get(key[0])
+    client = getattr(fmc.object, attr, None) if attr else None
+    if client is None:
+        logger.error("Unsupported object type '%s' (object '%s').", obj_type, obj_name)
+        cache[key] = None
+        return None
+
+    try:
+        found = client.get(name=obj_name)
+    except fireREST_exceptions.ResourceNotFoundError:
+        logger.error("%s '%s' not found on destination FMC.", obj_type, obj_name)
+        cache[key] = None
+        return None
+    except Exception:
+        logger.exception("Error looking up %s '%s' on destination FMC.", obj_type, obj_name)
+        cache[key] = None
+        return None
+
+    resolved = {
+        "type": found.get("type", obj_type),
+        "id": found["id"],
+        "name": found.get("name", obj_name),
+    }
+    logger.info(
+        "Resolved %s '%s': source id %s -> destination id %s",
+        obj_type, obj_name, obj_ref.get("id", "?"), resolved["id"],
+    )
+    cache[key] = resolved
+    return resolved
+
+
+def build_static_route_payload(
+    fmc: FMC,
+    route: Dict[str, Any],
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]],
+    missing: List[Tuple[str, str]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Build an IPv4 static route creation payload from an exported route,
+    re-linking every referenced object to its UUID on the destination FMC.
+
+    Re-linked: selectedNetworks, gateway.object and routeTracking (SLA
+    monitor). A literal gateway ({"literal": {...}}) is copied as-is.
+    Server-managed fields (id, metadata, links) are not copied. Neither is
+    egressInterfaceVirtualRouter: the FMC reports it inside the read-only
+    "metadata" block and derives it from interfaceName.
+
+    Args:
+        fmc (FMC): Connected destination FMC client.
+        route (Dict[str, Any]): Route definition from the JSON export.
+        cache (Dict): Lookup cache shared across the whole run.
+        missing (List[Tuple[str, str]]): Receives (type, name) of every
+            object that could not be resolved.
+
+    Returns:
+        Optional[Dict[str, Any]]: Payload ready to POST, or None if any
+        referenced object could not be resolved.
+    """
+    ok = True
+
+    def resolve(ref: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        nonlocal ok
+        resolved = resolve_object_by_name(fmc, ref, cache)
+        if resolved is None:
+            missing.append((ref.get("type") or "Unknown", ref.get("name") or "Unknown"))
+            ok = False
+        return resolved
+
+    payload: Dict[str, Any] = {
+        "type": route.get("type", "IPv4StaticRoute"),
+        "interfaceName": route["interfaceName"],
+        "selectedNetworks": [resolve(ref) for ref in route["selectedNetworks"]],
+        "metricValue": route.get("metricValue", 1),
+        "isTunneled": route.get("isTunneled", False),
+    }
+
+    gateway = route.get("gateway") or {}
+    if gateway.get("object"):
+        payload["gateway"] = {"object": resolve(gateway["object"])}
+    elif gateway:
+        payload["gateway"] = gateway  # literal IP, nothing to re-link
+
+    if route.get("routeTracking"):
+        payload["routeTracking"] = resolve(route["routeTracking"])
+
+    return payload if ok else None

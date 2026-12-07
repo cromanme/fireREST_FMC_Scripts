@@ -7,6 +7,11 @@ Connects to a Cisco FMC, reads a CSV file containing route UUIDs, looks up
 each UUID in a local JSON backup file, builds the required payloads, and
 creates the corresponding IPv4 static routes on the target FTD in bulk.
 
+UUIDs are not portable across FMC instances, so every object a route
+references (selected networks, gateway host, SLA monitor) is looked up by
+name on the target FMC and re-linked to its UUID there. Routes whose
+objects cannot be found are skipped and the missing objects are listed.
+
 Usage:
     Run this script directly. It will prompt for FMC credentials.
     A valid FTD UUID, a CSV file with route UUIDs, and a JSON backup
@@ -28,7 +33,7 @@ Author:
 from __future__ import annotations
 
 import logging
-from typing import Dict, List
+from typing import Dict, List, Optional, Set, Tuple
 
 import utils
 
@@ -53,37 +58,6 @@ BULK_CHUNK_SIZE: int = 1000                                    # max routes per 
 
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def build_route_payload(route: dict) -> dict:
-    """
-    Build a creation payload from a route definition in the JSON backup.
-
-    Strips server-managed fields (id, metadata, links) that must not be
-    included when POSTing a new route.
-
-    Args:
-        route (dict): Full route definition from the JSON backup.
-
-    Returns:
-        dict: Payload ready to be sent to the FMC API.
-    """
-    payload = {
-        "type": route.get("type", "IPv4StaticRoute"),
-        "interfaceName": route["interfaceName"],
-        "selectedNetworks": route["selectedNetworks"],
-        "gateway": route["gateway"],
-        "metricValue": route.get("metricValue", 1),
-        "isTunneled": route.get("isTunneled", False),
-    }
-    # egressInterfaceVirtualRouter is not sent: the FMC reports it inside the
-    # read-only "metadata" block and derives it from interfaceName; it is not
-    # a settable field in the OAS 7.6.5 route models.
-    return payload
-
-
-# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -91,7 +65,8 @@ def main() -> None:
     """
     1. Load route UUIDs from the CSV file.
     2. Load route definitions from the JSON backup.
-    3. Match each UUID to its route definition and build a creation payload.
+    3. Match each UUID to its route definition and build a creation payload,
+       looking up every referenced object by name on the target FMC.
     4. Bulk POST all payloads to the target FTD in chunks.
     """
     credentials = utils.prompt_fmc_credentials()
@@ -106,6 +81,9 @@ def main() -> None:
 
     payloads: List[dict] = []
     skipped: int = 0
+    unresolved: int = 0
+    lookup_cache: Dict[Tuple[str, str], Optional[Dict[str, str]]] = {}
+    missing_objects: Set[Tuple[str, str]] = set()
 
     for uuid in route_uuids:
         route = routes_by_uuid.get(uuid)
@@ -114,10 +92,29 @@ def main() -> None:
             skipped += 1
             continue
 
-        payloads.append(build_route_payload(route))
+        route_missing: List[Tuple[str, str]] = []
+        payload = utils.build_static_route_payload(fmc, route, lookup_cache, route_missing)
+        if payload is None:
+            logger.error(
+                "Route '%s' via '%s' skipped: referenced object(s) not found on target FMC.",
+                uuid, route.get("interfaceName"),
+            )
+            missing_objects.update(route_missing)
+            unresolved += 1
+            continue
+
+        payloads.append(payload)
+
+    if missing_objects:
+        logger.warning("Objects missing on target FMC (%d):", len(missing_objects))
+        for obj_type, obj_name in sorted(missing_objects):
+            logger.warning("    - %s '%s'", obj_type, obj_name)
 
     if not payloads:
-        logger.warning("No valid route payloads to create. Skipped: %d.", skipped)
+        logger.warning(
+            "No valid route payloads to create. Skipped: %d | Unresolved objects: %d.",
+            skipped, unresolved,
+        )
         fmc.conn.session.close()
         return
 
@@ -156,8 +153,9 @@ def main() -> None:
             logger.exception("Bulk create request failed for chunk of %d routes.", len(chunk))
 
     logger.info(
-        "Done. Created: %d | Skipped (not in JSON): %d | Failed: %d.",
-        created, skipped, failed,
+        "Done. Created: %d | Skipped (not in JSON): %d | "
+        "Skipped (objects missing on target): %d | Failed: %d.",
+        created, skipped, unresolved, failed,
     )
 
     fmc.conn.session.close()
