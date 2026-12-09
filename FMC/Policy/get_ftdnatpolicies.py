@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-get_ftdnatpolicies_natrules.py
+get_ftdnatpolicies.py
 
-Connects to a Cisco FMC and retrieves list of all FTD NAT rules,
+Connects to a Cisco FMC and retrieves list of all FTD NAT policies,
 saving the result to a JSON file.
 
 Usage:

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-get_ftdnatpolicies_natrules.py
+get_ftdnatpolicies_autonatrules.py
 
-Connects to a Cisco FMC and retrieves list of all FTD Manual NAT rules,
+Connects to a Cisco FMC and retrieves list of all FTD Auto NAT rules for a specific NAT Policy from FMC,
 saving the result to a JSON file.
 
 Usage:
@@ -46,7 +46,7 @@ NAT_POLICY_UUID: str    = "005056A4-7A08-0ed3-0000-021474840082"
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    """Retrieve all FTD Site to Site VPN topologies from FMC and save to JSON."""
+    """Retrieve all FTD Auto NAT rules for a specific NAT Policy from FMC and save to JSON."""
     credentials = utils.prompt_fmc_credentials()
     fmc = utils.fmc_connect(*credentials)
 
