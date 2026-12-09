@@ -13,9 +13,9 @@
 # Virtual environment
 .venv/
 
-#Claude
-.claude/
-CLAUDE.md
+#Claude (keep local settings private; share project skills)
+.claude/*
+!.claude/skills/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
