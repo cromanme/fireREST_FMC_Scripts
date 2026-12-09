@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 OUTPUT_FILE: str = "../Responses/ftdnatpolicies_manualnatrules.json"
+NAT_POLICY_UUID: str    = "005056A4-7A08-0ed3-0000-021474840082"
 
 # ---------------------------------------------------------------------------
 # Main
@@ -49,7 +50,7 @@ def main() -> None:
     fmc = utils.fmc_connect(*credentials)
 
     try:
-        response = fmc.policy.ftdnatpolicy.manualnatrule.get()
+        response = fmc.policy.ftdnatpolicy.manualnatrule.get(NAT_POLICY_UUID)
     except Exception:
         logger.exception("Failed to retrieve FTD NAT Manual rules from FMC.")
         raise SystemExit(1)
