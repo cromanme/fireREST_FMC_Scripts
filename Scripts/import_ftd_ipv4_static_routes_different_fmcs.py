@@ -64,16 +64,6 @@ FTD_UUID: str = "REPLACE_WITH_DESTINATION_FTD_UUID"
 CSV_FILENAME: str = "../output/ftd_ipv4_static_routes.csv"
 BULK_CHUNK_SIZE: int = 1000  # max routes per bulk API request
 
-# Source-FMC object 'type' (as embedded in Selected NetworksJSON) -> fmc.object.<attr>
-# on the destination FMC. selectedNetworks may reference any of these types.
-NETWORK_OBJECT_TYPE_TO_CLIENT_ATTR: Dict[str, str] = {
-    "host": "host",
-    "network": "network",
-    "networkgroup": "networkgroup",
-    "range": "range",
-    "fqdn": "fqdn",
-}
-
 
 # ---------------------------------------------------------------------------
 # CSV parsing
@@ -135,36 +125,6 @@ def parse_selected_networks(raw: str, rec_desc: str) -> Optional[List[Dict[str, 
 # Destination lookups
 # ---------------------------------------------------------------------------
 
-class DestinationObjectCache:
-    """
-    Per-run cache of destination-FMC objects, keyed by fmc.object.* client
-    attribute name. A full listing is fetched once per object type instead
-    of once per lookup, so repeated references resolve in O(1).
-    """
-
-    def __init__(self, fmc: Any) -> None:
-        self.fmc = fmc
-        self._by_attr: Dict[str, Dict[str, Dict[str, Any]]] = {}
-
-    def _ensure_loaded(self, client_attr: str) -> Dict[str, Dict[str, Any]]:
-        if client_attr not in self._by_attr:
-            client = getattr(self.fmc.object, client_attr)
-            try:
-                items = client.get() or []
-            except Exception:
-                logger.exception("Failed to list destination '%s' objects.", client_attr)
-                items = []
-            if isinstance(items, dict):
-                items = [items]
-            self._by_attr[client_attr] = {item["name"]: item for item in items if item.get("name")}
-            logger.info("Cached %d destination '%s' object(s).", len(self._by_attr[client_attr]), client_attr)
-        return self._by_attr[client_attr]
-
-    def lookup(self, client_attr: str, name: str) -> Optional[Dict[str, Any]]:
-        """Return the destination object with the given name, or None if not present."""
-        return self._ensure_loaded(client_attr).get(name)
-
-
 def load_destination_interfaces(fmc: Any, device_uuid: str) -> Dict[str, str]:
     """
     Return {interface_name: interface_id} for every physical, EtherChannel and
@@ -203,18 +163,20 @@ def load_destination_interfaces(fmc: Any, device_uuid: str) -> Dict[str, str]:
 # ---------------------------------------------------------------------------
 
 def resolve_object_reference(
-    cache: DestinationObjectCache,
+    fmc: Any,
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]],
     obj_ref: Dict[str, Any],
     field_label: str,
     rec_desc: str,
     missing: List[Tuple[str, str]],
 ) -> Optional[Dict[str, str]]:
     """
-    Resolve a source-FMC object reference ({'id', 'type', 'name'}) to its
-    destination-FMC equivalent by looking it up by name.
+    Resolve a source-FMC object reference to its destination-FMC equivalent
+    via utils.resolve_object_by_name, recording failures in *missing*.
 
     Args:
-        cache (DestinationObjectCache): Destination-FMC object cache.
+        fmc: Authenticated destination FMC client instance.
+        cache (Dict): Lookup cache shared across the whole run.
         obj_ref (Dict[str, Any]): Object reference embedded in the exported CSV.
         field_label (str): Field this reference came from (for logging).
         rec_desc (str): Human-readable route identifier (for logging).
@@ -223,42 +185,15 @@ def resolve_object_reference(
     Returns:
         Optional[Dict[str, str]]: {'id', 'type', 'name'} for the destination object, or None.
     """
-    obj_type = obj_ref.get("type")
-    obj_name = obj_ref.get("name")
-    src_id = obj_ref.get("id")
-
-    if not obj_type or not obj_name:
-        logger.error("[%s] Field '%s' is missing 'type' or 'name': %s", rec_desc, field_label, obj_ref)
-        missing.append((obj_type or "Unknown", obj_name or "<unknown>"))
-        return None
-
-    client_attr = NETWORK_OBJECT_TYPE_TO_CLIENT_ATTR.get(obj_type.lower())
-    if client_attr is None:
-        logger.error(
-            "[%s] Field '%s' references unsupported object type '%s' (object '%s').",
-            rec_desc, field_label, obj_type, obj_name,
-        )
-        missing.append((obj_type, obj_name))
-        return None
-
-    found = cache.lookup(client_attr, obj_name)
-    if not found:
-        logger.error(
-            "[%s] Missing referenced object: %s '%s' (field '%s') not found on destination FMC.",
-            rec_desc, obj_type, obj_name, field_label,
-        )
-        missing.append((obj_type, obj_name))
-        return None
-
-    logger.info(
-        "[%s] Resolved %s '%s': source id=%s -> destination id=%s.",
-        rec_desc, obj_type, obj_name, src_id, found["id"],
-    )
-    return {"id": found["id"], "type": found.get("type", obj_type), "name": found.get("name", obj_name)}
+    resolved = utils.resolve_object_by_name(fmc, obj_ref, cache)
+    if resolved is None:
+        logger.error("[%s] Could not resolve field '%s' on destination FMC: %s", rec_desc, field_label, obj_ref)
+        missing.append((obj_ref.get("type") or "Unknown", obj_ref.get("name") or "<unknown>"))
+    return resolved
 
 
 def resolve_gateway(
-    cache: DestinationObjectCache, gateway_name: str, rec_desc: str, missing: List[Tuple[str, str]]
+    fmc: Any, cache: Dict[Tuple[str, str], Optional[Dict[str, str]]], gateway_name: str, rec_desc: str, missing: List[Tuple[str, str]]
 ) -> Optional[Dict[str, str]]:
     """Resolve the route's gateway (always a Host object per the FMC schema) by name."""
     gateway_name = (gateway_name or "").strip()
@@ -266,7 +201,7 @@ def resolve_gateway(
         logger.error("[%s] Missing 'Gateway' name in source row.", rec_desc)
         missing.append(("Host", "<missing>"))
         return None
-    return resolve_object_reference(cache, {"type": "Host", "name": gateway_name}, "gateway", rec_desc, missing)
+    return resolve_object_reference(fmc, cache, {"type": "Host", "name": gateway_name}, "gateway", rec_desc, missing)
 
 
 # ---------------------------------------------------------------------------
@@ -298,7 +233,8 @@ def build_route_payload(interface: str, selected_nets: List[Dict[str, str]], gat
 def process_row(
     index: int,
     row: Dict[str, str],
-    cache: DestinationObjectCache,
+    fmc: Any,
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]],
     interface_names: Dict[str, str],
 ) -> Tuple[Optional[Dict[str, Any]], List[Tuple[str, str]]]:
     """
@@ -308,7 +244,8 @@ def process_row(
     Args:
         index (int): 1-based row number (for logging).
         row (Dict[str, str]): CSV row as produced by export_ipv4_static_routes_to_csv.py.
-        cache (DestinationObjectCache): Destination-FMC object cache.
+        fmc: Authenticated destination FMC client instance.
+        cache (Dict): Lookup cache shared across the whole run.
         interface_names (Dict[str, str]): Destination interface name -> UUID.
 
     Returns:
@@ -355,13 +292,13 @@ def process_row(
             missing.append(("Unknown", "<invalid entry>"))
             ok = False
             continue
-        resolved = resolve_object_reference(cache, ref, "selectedNetworks[]", rec_desc, missing)
+        resolved = resolve_object_reference(fmc, cache, ref, "selectedNetworks[]", rec_desc, missing)
         if resolved is None:
             ok = False
         else:
             selected_nets.append(resolved)
 
-    gateway_obj = resolve_gateway(cache, gateway_name, rec_desc, missing)
+    gateway_obj = resolve_gateway(fmc, cache, gateway_name, rec_desc, missing)
     if gateway_obj is None:
         ok = False
 
@@ -464,7 +401,7 @@ def main() -> None:
         raise SystemExit(0)
 
     result = ImportResult(total=len(rows))
-    cache = DestinationObjectCache(fmc)
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]] = {}
 
     logger.info("Loading interfaces from destination FTD %s ...", FTD_UUID)
     interface_names = load_destination_interfaces(fmc, FTD_UUID)
@@ -477,7 +414,7 @@ def main() -> None:
 
     payloads: List[Dict[str, Any]] = []
     for index, row in enumerate(rows, start=1):
-        payload, missing = process_row(index, row, cache, interface_names)
+        payload, missing = process_row(index, row, fmc, cache, interface_names)
         result.missing_objects.update(missing)
         if payload is None:
             result.failed += 1

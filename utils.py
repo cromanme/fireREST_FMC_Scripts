@@ -30,6 +30,9 @@ OBJECT_TYPE_TO_CLIENT_ATTR: Dict[str, str] = {
     "securityzone": "securityzone",
     "interfacegroup": "interfacegroup",
     "slamonitor": "slamonitor",
+    "protocolportobject": "protocolportobject",
+    "ipv4addresspool": "ipv4addresspool",
+    "ipv6addresspool": "ipv6addresspool",
 }
 
 

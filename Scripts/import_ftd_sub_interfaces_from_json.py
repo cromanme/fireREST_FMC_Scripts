@@ -77,14 +77,6 @@ _READONLY_FIELDS = frozenset({"id", "links", "metadata"})
 REQUIRED_FIELDS: Tuple[str, ...] = ("name", "vlanId", "subIntfId")
 
 # Object reference 'type' (as embedded by FMC in the export) -> fmc.object.<attr>.
-# Only object types with a create/read client available in fireREST are listed;
-# anything else is reported as an unsupported/missing reference.
-REFERENCE_TYPE_TO_CLIENT_ATTR: Dict[str, str] = {
-    "securityzone": "securityzone",
-    "ipv4addresspool": "ipv4addresspool",
-    "ipv6addresspool": "ipv6addresspool",
-}
-
 # Dotted paths (within a sub-interface payload) that hold an object reference
 # shaped like {"id": ..., "type": ..., "name": ...}.
 REFERENCE_FIELD_PATHS: Tuple[Tuple[str, ...], ...] = (
@@ -171,36 +163,6 @@ def validate_record(rec: Dict[str, Any], rec_desc: str) -> List[str]:
 # Destination lookups
 # ---------------------------------------------------------------------------
 
-class DestinationObjectCache:
-    """
-    Per-run cache of destination-FMC objects, keyed by fmc.object.* client
-    attribute name. A full listing is fetched once per object type instead
-    of once per lookup, so repeated references resolve in O(1).
-    """
-
-    def __init__(self, fmc: Any) -> None:
-        self.fmc = fmc
-        self._by_attr: Dict[str, Dict[str, Dict[str, Any]]] = {}
-
-    def _ensure_loaded(self, client_attr: str) -> Dict[str, Dict[str, Any]]:
-        if client_attr not in self._by_attr:
-            client = getattr(self.fmc.object, client_attr)
-            try:
-                items = client.get() or []
-            except Exception:
-                logger.exception("Failed to list destination '%s' objects.", client_attr)
-                items = []
-            if isinstance(items, dict):
-                items = [items]
-            self._by_attr[client_attr] = {item["name"]: item for item in items if item.get("name")}
-            logger.info("Cached %d destination '%s' object(s).", len(self._by_attr[client_attr]), client_attr)
-        return self._by_attr[client_attr]
-
-    def lookup(self, client_attr: str, name: str) -> Optional[Dict[str, Any]]:
-        """Return the destination object with the given name, or None if not present."""
-        return self._ensure_loaded(client_attr).get(name)
-
-
 def load_destination_parent_interfaces(fmc: Any, device_uuid: str) -> Dict[str, str]:
     """
     Return {interface_name: interface_id} for every physical and EtherChannel
@@ -256,7 +218,8 @@ def _set_nested(d: Dict[str, Any], path: Tuple[str, ...], value: Any) -> None:
 
 
 def resolve_reference(
-    cache: DestinationObjectCache,
+    fmc: Any,
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]],
     ref: Dict[str, Any],
     field_label: str,
     rec_desc: str,
@@ -267,7 +230,8 @@ def resolve_reference(
     its destination-FMC equivalent by looking it up by name.
 
     Args:
-        cache (DestinationObjectCache): Destination-FMC object cache.
+        fmc: Authenticated destination FMC client instance.
+        cache (Dict): Lookup cache shared across the whole run.
         ref (Dict[str, Any]): Object reference from the exported sub-interface.
         field_label (str): Dotted field path this reference came from (for logging).
         rec_desc (str): Human-readable sub-interface identifier (for logging).
@@ -294,29 +258,11 @@ def resolve_reference(
         missing.append((obj_type, "<no name in export>"))
         return None
 
-    client_attr = REFERENCE_TYPE_TO_CLIENT_ATTR.get(obj_type.lower())
-    if client_attr is None:
-        logger.error(
-            "[%s] Field '%s' references unsupported object type '%s' (object '%s').",
-            rec_desc, field_label, obj_type, obj_name,
-        )
+    resolved = utils.resolve_object_by_name(fmc, ref, cache)
+    if resolved is None:
+        logger.error("[%s] Could not resolve field '%s' on destination FMC: %s", rec_desc, field_label, ref)
         missing.append((obj_type, obj_name))
-        return None
-
-    found = cache.lookup(client_attr, obj_name)
-    if not found:
-        logger.error(
-            "[%s] Missing referenced object: %s '%s' (field '%s') not found on destination FMC.",
-            rec_desc, obj_type, obj_name, field_label,
-        )
-        missing.append((obj_type, obj_name))
-        return None
-
-    logger.info(
-        "[%s] Resolved %s '%s': source id=%s -> destination id=%s.",
-        rec_desc, obj_type, obj_name, src_id, found["id"],
-    )
-    return {"id": found["id"], "type": found.get("type", obj_type), "name": found.get("name", obj_name)}
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +270,8 @@ def resolve_reference(
 # ---------------------------------------------------------------------------
 
 def build_subinterface_payload(
-    cache: DestinationObjectCache,
+    fmc: Any,
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]],
     parent_names: Dict[str, str],
     rec: Dict[str, Any],
     rec_desc: str,
@@ -336,7 +283,8 @@ def build_subinterface_payload(
     the destination FMC, replacing source-FMC UUIDs with destination UUIDs.
 
     Args:
-        cache (DestinationObjectCache): Destination-FMC object cache.
+        fmc: Authenticated destination FMC client instance.
+        cache (Dict): Lookup cache shared across the whole run.
         parent_names (Dict[str, str]): Destination parent interface name -> UUID.
         rec (Dict[str, Any]): Source sub-interface record.
         rec_desc (str): Human-readable sub-interface identifier (for logging).
@@ -375,7 +323,7 @@ def build_subinterface_payload(
             continue  # field not used on this sub-interface
 
         field_label = ".".join(path)
-        resolved = resolve_reference(cache, ref, field_label, rec_desc, missing)
+        resolved = resolve_reference(fmc, cache, ref, field_label, rec_desc, missing)
         if resolved is None:
             ok = False
             continue
@@ -439,7 +387,7 @@ def process_subinterfaces(fmc_dst: Any, device_uuid: str, records: List[Dict[str
     skipping (and reporting) any record whose dependencies cannot be resolved.
     """
     result = ImportResult(total=len(records))
-    cache = DestinationObjectCache(fmc_dst)
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]] = {}
 
     logger.info("Loading parent interfaces from destination FTD %s ...", device_uuid)
     parent_names = load_destination_parent_interfaces(fmc_dst, device_uuid)
@@ -464,7 +412,7 @@ def process_subinterfaces(fmc_dst: Any, device_uuid: str, records: List[Dict[str
             result.failed += 1
             continue
 
-        payload, missing = build_subinterface_payload(cache, parent_names, rec, rec_desc)
+        payload, missing = build_subinterface_payload(fmc_dst, cache, parent_names, rec, rec_desc)
         for obj_type, obj_name in missing:
             if obj_type == "ParentInterface":
                 result.missing_parents.add(obj_name)

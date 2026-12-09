@@ -35,8 +35,6 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from fireREST import exceptions as fireREST_exceptions
-
 import utils
 
 # ---------------------------------------------------------------------------
@@ -55,18 +53,6 @@ logger = logging.getLogger(__name__)
 
 INPUT_JSON_FILE: str      = "/Users/cmendezm/Documents/GitHub/fireREST_FMC_Scripts/FMC/Responses/ftdnatpolicies_autonatrule.json"          # exported Auto NAT rules
 DST_NAT_POLICY_UUID: str  = "005056A4-7A08-0ed3-0000-017179871078"     # target FTD NAT policy UUID
-
-# Maps the object 'type' as recorded in the exported rule to the matching
-# fireREST client attribute under fmc.object.
-OBJECT_TYPE_TO_CLIENT_ATTR: Dict[str, str] = {
-    "host": "host",
-    "network": "network",
-    "networkgroup": "networkgroup",
-    "range": "range",
-    "fqdn": "fqdn",
-    "securityzone": "securityzone",
-    "interfacegroup": "interfacegroup",
-}
 
 # Top-level FTDAutoNatRule scalar fields that can be copied through as-is.
 SCALAR_FIELDS: Tuple[str, ...] = (
@@ -153,24 +139,17 @@ def describe_rule(rule: Dict[str, Any], index: int) -> str:
     return f"Rule #{index} ({original_name} -> <interface>)"
 
 
-def _object_client_for_type(fmc: Any, obj_type: Optional[str]) -> Optional[Any]:
-    """Return the fmc.object.* client that manages the given object type."""
-    attr = OBJECT_TYPE_TO_CLIENT_ATTR.get((obj_type or "").lower())
-    if attr is None:
-        return None
-    return getattr(fmc.object, attr, None)
-
-
 def resolve_object(
     fmc_dst: Any,
     obj_ref: Dict[str, Any],
     field_label: str,
     rule_desc: str,
     missing: List[Tuple[str, str]],
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]],
 ) -> Optional[Dict[str, str]]:
     """
-    Resolve a source-FMC object reference (type/name/id) to its destination-FMC
-    equivalent by looking it up by name.
+    Resolve a source-FMC object reference to its destination-FMC equivalent
+    via utils.resolve_object_by_name, recording failures in *missing*.
 
     Args:
         fmc_dst: Connected destination FMC client.
@@ -178,50 +157,16 @@ def resolve_object(
         field_label (str): Name of the rule field this reference came from (for logging).
         rule_desc (str): Human-readable rule identifier (for logging).
         missing (List[Tuple[str, str]]): Accumulator for (type, name) pairs that could not be resolved.
+        cache (Dict): Lookup cache shared across the whole run.
 
     Returns:
         Optional[Dict[str, str]]: {"type", "id", "name"} for the destination object, or None on failure.
     """
-    obj_type = obj_ref.get("type")
-    obj_name = obj_ref.get("name")
-
-    if not obj_type or not obj_name:
-        logger.error("[%s] Field '%s' is missing 'type' or 'name' in source data: %s", rule_desc, field_label, obj_ref)
-        missing.append((obj_type or "Unknown", obj_name or "Unknown"))
-        return None
-
-    client = _object_client_for_type(fmc_dst, obj_type)
-    if client is None:
-        logger.error(
-            "[%s] Field '%s' references unsupported object type '%s' (object '%s').",
-            rule_desc, field_label, obj_type, obj_name,
-        )
-        missing.append((obj_type, obj_name))
-        return None
-
-    logger.info("[%s] Looking up %s '%s' (field '%s') on destination FMC.", rule_desc, obj_type, obj_name, field_label)
-    try:
-        found = client.get(name=obj_name)
-    except fireREST_exceptions.ResourceNotFoundError:
-        logger.error(
-            "[%s] Missing referenced object: %s '%s' (field '%s') not found on destination FMC.",
-            rule_desc, obj_type, obj_name, field_label,
-        )
-        missing.append((obj_type, obj_name))
-        return None
-    except Exception:
-        logger.exception(
-            "[%s] Error looking up %s '%s' (field '%s') on destination FMC.",
-            rule_desc, obj_type, obj_name, field_label,
-        )
-        missing.append((obj_type, obj_name))
-        return None
-
-    logger.info(
-        "[%s] Resolved %s '%s': source id %s -> destination id %s",
-        rule_desc, obj_type, obj_name, obj_ref.get("id", "?"), found["id"],
-    )
-    return {"type": found.get("type", obj_type), "id": found["id"], "name": found.get("name", obj_name)}
+    resolved = utils.resolve_object_by_name(fmc_dst, obj_ref, cache)
+    if resolved is None:
+        logger.error("[%s] Could not resolve field '%s' on destination FMC: %s", rule_desc, field_label, obj_ref)
+        missing.append((obj_ref.get("type") or "Unknown", obj_ref.get("name") or "Unknown"))
+    return resolved
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +178,7 @@ def build_autonatrule_payload(
     rule: Dict[str, Any],
     rule_desc: str,
     missing: List[Tuple[str, str]],
+    cache: Dict[Tuple[str, str], Optional[Dict[str, str]]],
 ) -> Optional[Dict[str, Any]]:
     """
     Build a creation payload for a single Auto NAT rule, remapping every
@@ -243,6 +189,7 @@ def build_autonatrule_payload(
         rule (Dict[str, Any]): Source rule definition from the exported JSON.
         rule_desc (str): Human-readable rule identifier (for logging).
         missing (List[Tuple[str, str]]): Accumulator for (type, name) pairs that could not be resolved.
+        cache (Dict): Lookup cache shared across the whole run.
 
     Returns:
         Optional[Dict[str, Any]]: Payload ready for create(), or None if a required object is missing.
@@ -263,7 +210,7 @@ def build_autonatrule_payload(
         logger.error("[%s] Missing required field 'originalNetwork' in source rule.", rule_desc)
         ok = False
     else:
-        resolved = resolve_object(fmc_dst, original_ref, "originalNetwork", rule_desc, missing)
+        resolved = resolve_object(fmc_dst, original_ref, "originalNetwork", rule_desc, missing, cache)
         if resolved is None:
             ok = False
         else:
@@ -271,7 +218,7 @@ def build_autonatrule_payload(
 
     translated_ref = rule.get("translatedNetwork")
     if translated_ref:
-        resolved = resolve_object(fmc_dst, translated_ref, "translatedNetwork", rule_desc, missing)
+        resolved = resolve_object(fmc_dst, translated_ref, "translatedNetwork", rule_desc, missing, cache)
         if resolved is None:
             ok = False
         else:
@@ -280,7 +227,7 @@ def build_autonatrule_payload(
     for field in ("sourceInterface", "destinationInterface"):
         ref = rule.get(field)
         if ref:
-            resolved = resolve_object(fmc_dst, ref, field, rule_desc, missing)
+            resolved = resolve_object(fmc_dst, ref, field, rule_desc, missing, cache)
             if resolved is None:
                 ok = False
             else:
@@ -295,7 +242,7 @@ def build_autonatrule_payload(
 
         pool_ref = pat_options.get("patPoolAddress")
         if pool_ref:
-            resolved = resolve_object(fmc_dst, pool_ref, "patOptions.patPoolAddress", rule_desc, missing)
+            resolved = resolve_object(fmc_dst, pool_ref, "patOptions.patPoolAddress", rule_desc, missing, cache)
             if resolved is None:
                 ok = False
             else:
@@ -334,13 +281,14 @@ def main() -> None:
     migrated = 0
     failed = 0
     missing_objects: Set[Tuple[str, str]] = set()
+    lookup_cache: Dict[Tuple[str, str], Optional[Dict[str, str]]] = {}
 
     for index, rule in enumerate(rules, start=1):
         rule_desc = describe_rule(rule, index)
         logger.info("Processing %s (%d of %d).", rule_desc, index, total)
 
         rule_missing: List[Tuple[str, str]] = []
-        payload = build_autonatrule_payload(fmc_dst, rule, rule_desc, rule_missing)
+        payload = build_autonatrule_payload(fmc_dst, rule, rule_desc, rule_missing, lookup_cache)
 
         if payload is None:
             failed += 1
